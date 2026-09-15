@@ -1,6 +1,7 @@
 package whatsapp
 
 import (
+	"encoding/hex"
 	"context"
 	"fmt"
 	"regexp"
@@ -26,6 +27,11 @@ const (
 	EventTypeMessageReaction = "message.reaction"
 	EventTypeMessageRevoked  = "message.revoked"
 	EventTypeMessageEdited   = "message.edited"
+	// EventTypePollVote is emitted when a contact votes on a poll. The vote is
+	// decrypted with the device keys; selected options are forwarded as the
+	// SHA-256 hex of each option name (WhatsApp never sends the names back), so
+	// the consumer that created the poll maps hashes to its own option list.
+	EventTypePollVote = "poll.vote"
 )
 
 // WebhookEvent is the top-level structure for webhook payloads
@@ -151,6 +157,26 @@ func buildEventPayload(ctx context.Context, client *whatsmeow.Client, evt *event
 			}
 			return EventTypeMessageEdited, payload, nil
 		}
+	}
+
+	// Check for poll vote (PollUpdateMessage). Never falls through to the
+	// generic "message" path: a vote is not conversation content.
+	if pollUpdate := msg.GetPollUpdateMessage(); pollUpdate != nil {
+		if key := pollUpdate.GetPollCreationMessageKey(); key != nil {
+			payload["poll_message_id"] = key.GetID()
+		}
+		hashes := []string{}
+		if client != nil {
+			if vote, err := client.DecryptPollVote(ctx, evt); err != nil {
+				logrus.Warnf("Failed to decrypt poll vote %s: %v", evt.Info.ID, err)
+			} else if vote != nil {
+				for _, h := range vote.GetSelectedOptions() {
+					hashes = append(hashes, hex.EncodeToString(h))
+				}
+			}
+		}
+		payload["selected_option_hashes"] = hashes
+		return EventTypePollVote, payload, nil
 	}
 
 	// Check for reaction message
