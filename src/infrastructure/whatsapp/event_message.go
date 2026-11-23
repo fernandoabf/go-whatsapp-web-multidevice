@@ -276,14 +276,18 @@ func populatedMessageFields(msg *waE2E.Message) []string {
 }
 
 func buildFromFields(ctx context.Context, client *whatsmeow.Client, evt *events.Message, payload map[string]any) {
-	chatJID := evt.Info.Chat.ToNonAD()
+	buildFromFieldsFromInfo(ctx, client, &evt.Info, payload)
+}
+
+func buildFromFieldsFromInfo(ctx context.Context, client *whatsmeow.Client, info *types.MessageInfo, payload map[string]any) {
+	chatJID := info.Chat.ToNonAD()
 	if chatJID.Server == "lid" {
 		payload["chat_lid"] = chatJID.String()
 		chatJID = NormalizeJIDFromLID(ctx, chatJID, client).ToNonAD()
 	}
 	payload["chat_id"] = chatJID.String()
 
-	senderJID := evt.Info.Sender
+	senderJID := info.Sender
 	if senderJID.Server == "lid" {
 		payload["from_lid"] = senderJID.ToNonAD().String()
 	}

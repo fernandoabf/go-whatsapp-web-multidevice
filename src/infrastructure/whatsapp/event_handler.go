@@ -60,7 +60,7 @@ func handler(ctx context.Context, instance *DeviceInstance, rawEvt any) {
 	case *events.Message:
 		handleMessage(ctx, evt, chatStorageRepo, client)
 	case *events.UndecryptableMessage:
-		handleUndecryptableMessage(evt)
+		handleUndecryptableMessage(ctx, evt, client)
 	case *events.MediaRetry:
 		handleMediaRetry(ctx, client, evt)
 	case *events.Receipt:
@@ -95,17 +95,63 @@ func handler(ctx context.Context, instance *DeviceInstance, rawEvt any) {
 }
 
 // handleUndecryptableMessage surfaces messages that arrived but could not be
-// decrypted. They carry no plaintext, so there is nothing to store or forward,
+// decrypted. Most carry no plaintext, so there is nothing to store or forward,
 // but dropping them without a trace makes the common "messages from this
 // contact never arrive" report impossible to diagnose.
-func handleUndecryptableMessage(evt *events.UndecryptableMessage) {
-	log.Warnf("Undecryptable message %s from %s (unavailable: %v, type: %q, fail mode: %q). No webhook or storage entry is produced for it.",
+//
+// The exception is the "unavailable" placeholder for view-once messages:
+// WhatsApp withholds view-once content from linked devices, so this
+// placeholder is the only signal a companion device receives that the contact
+// sent one (WhatsApp Web turns it into "You received a view once message").
+// It is forwarded as a `message` event with `view_once` and `unavailable` set
+// and no body. Nothing is stored and Chatwoot handling is unchanged.
+func handleUndecryptableMessage(ctx context.Context, evt *events.UndecryptableMessage, client *whatsmeow.Client) {
+	log.Warnf("Undecryptable message %s from %s (unavailable: %v, type: %q, fail mode: %q).",
 		evt.Info.ID,
 		evt.Info.SourceString(),
 		evt.IsUnavailable,
 		evt.UnavailableType,
 		evt.DecryptFailMode,
 	)
+	if !isViewOncePlaceholder(evt) {
+		return
+	}
+	go func() {
+		webhookCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		envelope := buildViewOncePlaceholderEvent(webhookCtx, client, evt)
+		if err := forwardPayloadToConfiguredWebhooks(webhookCtx, envelope, EventTypeMessage); err != nil {
+			log.Warnf("Failed to forward view-once placeholder %s to webhooks: %v", evt.Info.ID, err)
+		}
+	}()
+}
+
+func isViewOncePlaceholder(evt *events.UndecryptableMessage) bool {
+	return evt != nil && evt.IsUnavailable && evt.UnavailableType == events.UnavailableTypeViewOnce &&
+		!strings.Contains(evt.Info.SourceString(), "broadcast")
+}
+
+// buildViewOncePlaceholderEvent mirrors the regular message envelope
+// (event, device_id, payload with id/timestamp/from/chat_id/from_name) so
+// consumers reuse their parsing.
+func buildViewOncePlaceholderEvent(ctx context.Context, client *whatsmeow.Client, evt *events.UndecryptableMessage) map[string]any {
+	payload := map[string]any{
+		"id":          evt.Info.ID,
+		"timestamp":   evt.Info.Timestamp.Format(time.RFC3339),
+		"is_from_me":  evt.Info.IsFromMe,
+		"view_once":   true,
+		"unavailable": true,
+	}
+	buildFromFieldsFromInfo(ctx, client, &evt.Info, payload)
+	addSenderDisplayName(ctx, client, payload, evt.Info.IsFromMe, evt.Info.PushName)
+	if pushname := evt.Info.PushName; pushname != "" {
+		payload["from_name"] = pushname
+	}
+	envelope := map[string]any{"event": EventTypeMessage, "payload": payload}
+	if client != nil && client.Store != nil && client.Store.ID != nil {
+		envelope["device_id"] = NormalizeJIDFromLID(ctx, client.Store.ID.ToNonAD(), client).ToNonAD().String()
+	}
+	return envelope
 }
 
 func handleDeleteForMe(ctx context.Context, evt *events.DeleteForMe, chatStorageRepo domainChatStorage.IChatStorageRepository, deviceID string, client *whatsmeow.Client) {

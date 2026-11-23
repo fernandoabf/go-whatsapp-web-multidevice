@@ -3082,6 +3082,9 @@ func (r *SQLiteRepository) InitializeSchema() error {
 	if err != nil {
 		return err
 	}
+	if version, err = r.repairEveriumForkSlot44(version); err != nil {
+		return err
+	}
 
 	// Run migrations based on version
 	migrations := r.getMigrations()
@@ -3092,6 +3095,32 @@ func (r *SQLiteRepository) InitializeSchema() error {
 	}
 
 	return nil
+}
+
+// everiumForkSlot44 is the version the Everium fork (everium/view-once, until
+// 7c4a1da) used for its own Chatwoot column, the same slot upstream later gave
+// to poll_definitions. A database migrated by that fork reports version 44 or
+// more but has no poll_definitions table, so the upstream migrations from 44 on
+// would be skipped.
+const everiumForkSlot44 = 44
+
+// repairEveriumForkSlot44 rewinds such a database to 43 so migrations 44+ run.
+// They are idempotent (CREATE ... IF NOT EXISTS) or touch columns the fork never
+// added. The fork's extra column stays and is unused.
+func (r *SQLiteRepository) repairEveriumForkSlot44(version int) (int, error) {
+	if version < everiumForkSlot44 {
+		return version, nil
+	}
+	var one int
+	err := r.db.QueryRow("SELECT 1 FROM poll_definitions LIMIT 1").Scan(&one)
+	if err == nil || errors.Is(err, sql.ErrNoRows) {
+		return version, nil
+	}
+	if _, err := r.db.Exec("DELETE FROM schema_info WHERE version >= ?", everiumForkSlot44); err != nil {
+		return version, fmt.Errorf("rewind fork schema slot 44: %w", err)
+	}
+	logrus.Warnf("chatstorage: schema version %d without poll_definitions (Everium fork slot 44), rewinding to %d", version, everiumForkSlot44-1)
+	return everiumForkSlot44 - 1, nil
 }
 
 // getSchemaVersion returns the current schema version
